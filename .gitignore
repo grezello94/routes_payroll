@@ -13,3 +13,4 @@ verify-firestore*.json
 .env.local
 .vercel/
 .vercel
+.vscode/

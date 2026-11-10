@@ -4901,9 +4901,10 @@ function openPayslip(record, month, companyOverride = null) {
 }
 
 function getPayslipLineItems(calc) {
+  const hasIncrement = Number(calc.increment || 0) > 0;
   const additions = [
     { label: "Present Salary", amount: calc.presentSalary },
-    { label: "Increment", amount: calc.increment },
+    { label: "Increment", amount: calc.increment, isIncrement: hasIncrement },
     { label: "Gross Salary", amount: calc.grossSalary, total: true },
   ];
   const deductions = [{ label: "Old Advance Taken", amount: calc.oldAdvanceTaken }];
@@ -4925,11 +4926,14 @@ function renderPayslipCard(record, calc, month, company, displayComment = null) 
   const hasPendingAdvance = calc.advanceRemained > 0;
   const { additions, deductions } = getPayslipLineItems(calc);
   const renderLines = (items) => items.map((item) => `
-    <div class="slip-line${item.total ? " slip-line-total" : ""}"><span>${escapeHtml(item.label)}</span><strong>${formatCurrency(item.amount)}</strong></div>
+    <div class="slip-line${item.total ? " slip-line-total" : ""}${item.isIncrement ? " slip-line-increment" : ""}"><span>${escapeHtml(item.label)}</span><strong>${formatCurrency(item.amount)}</strong></div>
   `).join("");
 
   return `
     <article class="payslip-sheet payslip-professional">
+      <div class="slip-confidential-notice">
+        <span>STRICTLY CONFIDENTIAL — PERSONAL DOCUMENT</span>
+      </div>
       <header class="slip-header">
         ${company?.logoDataUrl ? `<img src="${escapeHtml(company.logoDataUrl)}" alt="${escapeHtml(companyName)} logo" class="slip-logo" />` : ""}
         <div class="slip-company">
@@ -5007,6 +5011,8 @@ function getPayslipText(data) {
   const { additions, deductions } = getPayslipLineItems(calc);
   const textLines = (items) => items.map((item) => `${item.label}: ${formatCurrency(item.amount)}`);
   return [
+    "*** STRICTLY CONFIDENTIAL — PERSONAL DOCUMENT ***",
+    "",
     "Routes Payroll Payslip",
     `Company: ${company?.name || "-"}`,
     `Year-Month: ${formatMonth(month)}`,
@@ -5190,6 +5196,8 @@ function getPayslipStyles() {
     .payslip-sheet.payslip-professional { box-sizing: border-box; width: min(640px, 100%); max-width: 100%; min-height: 0; margin: 0 auto; padding: 24px !important; border: 1px solid #dfe5ed !important; border-top: 3px solid #183b50 !important; border-radius: 4px !important; background: #fff !important; color: #20334a; font-family: Arial, "Helvetica Neue", sans-serif; font-size: 12px; line-height: 1.45; letter-spacing: 0; box-shadow: 0 3px 14px #172b4009 !important; }
     .payslip-sheet.payslip-professional::before { display: none !important; }
     .payslip-professional *, .payslip-professional *::before, .payslip-professional *::after { box-sizing: border-box; }
+    .payslip-professional .slip-confidential-notice { text-align: center; margin: 0 0 14px; line-height: 1.2; }
+    .payslip-professional .slip-confidential-notice span { color: #dc2626 !important; font-size: 11px; font-weight: 700 !important; letter-spacing: 0.8px; text-transform: uppercase; text-decoration: underline !important; text-decoration-color: #dc2626 !important; text-underline-offset: 3px; display: inline-block; }
     .payslip-professional .slip-header { display: flex; align-items: center; gap: 12px; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid #dce4ed; }
     .payslip-professional .slip-logo { width: 42px !important; height: 42px !important; max-width: 42px !important; flex: 0 0 42px; object-fit: contain; border: 0 !important; border-radius: 0 !important; }
     .payslip-professional .slip-company { min-width: 0; flex: 1; }
@@ -5217,6 +5225,8 @@ function getPayslipStyles() {
     .payslip-professional .slip-line-total { padding-top: 10px; border-bottom: 0; }
     .payslip-professional .slip-line-total > span,
     .payslip-professional .slip-line-total > strong { color: #172b40; font-weight: 700; }
+    .payslip-professional .slip-line-increment > span,
+    .payslip-professional .slip-line-increment > strong { color: #087443 !important; font-weight: 700 !important; }
     .payslip-professional .slip-advance-balance { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; gap: 5px; margin-top: 12px; padding: 10px 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
     .payslip-professional .slip-advance-balance > span { grid-column: 1; grid-row: 1; color: #20334a !important; font-size: 11px; font-weight: 700; }
     .payslip-professional .slip-advance-balance > strong { grid-column: 1; grid-row: 2; color: #722f37 !important; font-size: 22px; line-height: 1.2; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; letter-spacing: -0.5px; }
@@ -5242,6 +5252,8 @@ function getPayslipStyles() {
       #payslipDialog .slip-share-menu > summary { min-height: 40px !important; padding: 0 11px; font-size: 11px; }
       #payslipDialog .slip-share-options { width: 190px; }
       .payslip-sheet.payslip-professional { padding: 18px !important; }
+      .payslip-professional .slip-confidential-notice { margin-bottom: 10px; }
+      .payslip-professional .slip-confidential-notice span { font-size: 10px; }
       .payslip-professional .slip-header { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
       .payslip-professional .slip-company { grid-column: 1 / -1; }
       .payslip-professional .slip-header:has(.slip-logo) .slip-company { grid-column: 2; }
@@ -5272,6 +5284,8 @@ function getPayslipPrintStyles() {
     .payslip-sheet.payslip-professional:last-child { break-after: auto; page-break-after: auto; }
     @media print {
       .payslip-sheet.payslip-professional { padding: 4mm !important; border-radius: 0 !important; }
+      .payslip-professional .slip-confidential-notice { margin-bottom: 8px; }
+      .payslip-professional .slip-confidential-notice span { font-size: 10px; }
       .payslip-professional .slip-header { gap: 10px; margin-bottom: 10px; padding-bottom: 10px; }
       .payslip-professional .slip-logo { width: 36px !important; height: 36px !important; max-width: 36px !important; flex-basis: 36px; }
       .payslip-professional .slip-company h2 { font-size: 16px !important; }
