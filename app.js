@@ -22,6 +22,7 @@ const SELECTORS = {
   recoverUsernameBtn: document.getElementById("recoverUsernameBtn"),
   recoverBtn: document.getElementById("recoverBtn"),
   appMessage: document.getElementById("appMessage"),
+  payslipNotifications: document.getElementById("payslipNotifications"),
   saveStatus: document.getElementById("saveStatus"),
   employeesSection: document.getElementById("employeesSection"),
   employeeEditorDialog: document.getElementById("employeeEditorDialog"),
@@ -231,15 +232,19 @@ let pendingDeleteConfirmation = null;
 const pendingEmployeeDeletions = new Set();
 let currentRecords = [];
 let employeeMaster = [];
+let employeeMasterCompanyId = null;
 let activePayrollEmployeeId = "";
 let payrollSearchQuery = "";
 let payrollFilterMode = "all";
 let dirtyPayrollEmployeeIds = new Set();
+let payrollRecordScope = null;
+let payrollLoadRequest = null;
+let savedPayrollDeductions = new Map();
 let companies = [];
 let activeCompanyId = null;
 let pendingSaveTimer = null;
-let saveInFlight = false;
-let saveQueued = false;
+let pendingPayrollSave = null;
+let payrollSaveInFlight = null;
 let needsSetupFlow = false;
 let designationPresets = [];
 let pendingSettingsLogoDataUrl = "";
@@ -890,30 +895,47 @@ function currentEmployeeStatus(employee) {
 }
 
 async function loadEmployees() {
+  const companyId = getSelectedCompanyId();
+  const token = authToken;
+  const isCurrent = () => companyId === getSelectedCompanyId() && token === authToken;
   try {
-    const companyId = getSelectedCompanyId();
     const response = await apiRequest(`/api/employees?companyId=${companyId}`);
+    if (!isCurrent()) return;
     employeeMaster = Array.isArray(response.employees) ? response.employees : [];
+    employeeMasterCompanyId = companyId;
     // Fetch all payroll records for pending advances
     try {
       const payrollResp = await apiRequest('/api/payroll/all');
+      if (!isCurrent()) return;
       window.allPayrollRecords = Array.isArray(payrollResp.entries) ? payrollResp.entries : [];
     } catch (e) {
+      if (!isCurrent()) return;
       window.allPayrollRecords = [];
     }
+    updatePayrollIncrementBadge();
     renderEmployeeTable();
     renderLeaveResumeReport();
     renderDesignationSuggestions();
     renderDashboardInsights();
   } catch (error) {
+    if (!isCurrent()) return;
     employeeMaster = [];
+    employeeMasterCompanyId = null;
     window.allPayrollRecords = [];
+    updatePayrollIncrementBadge();
     renderEmployeeTable();
     renderLeaveResumeReport();
     renderDesignationSuggestions();
     renderDashboardInsights();
     setEmployeeMessage(employeeApiErrorMessage(error));
   }
+}
+
+function getSalaryIncrements(rows) {
+  return rows
+    .filter((row) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(row.month || ""))
+      && Number.isFinite(Number(row.increment)) && Number(row.increment) > 0)
+    .sort((a, b) => String(b.month).localeCompare(String(a.month)));
 }
 
 function renderEmployeeTable() {
@@ -1013,10 +1035,7 @@ function renderEmployeeTable() {
         activeMonth,
         true
       );
-      const increments = (payrollRowsByEmployee[String(employee.employeeId)] || [])
-        .filter((row) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(row.month || ""))
-          && Number.isFinite(Number(row.increment)) && Number(row.increment) > 0)
-        .sort((a, b) => String(b.month).localeCompare(String(a.month)));
+      const increments = getSalaryIncrements(payrollRowsByEmployee[String(employee.employeeId)] || []);
       const incrementHistory = increments.length
         ? `<details class="employee-history">
             <summary>
@@ -1870,6 +1889,7 @@ function printVerificationRecord(record) {
 }
 
 function getPayrollEntries(month = getSelectedMonth()) {
+  if (payrollRecordScope?.month !== month || payrollRecordScope.companyId !== getSelectedCompanyId()) return [];
   return currentRecords
     .map((record, index) => ({ record, index, calc: computePayroll(record, month) }))
     .filter((item) => isPayrollVisibleForMonth(item.record, month));
@@ -1943,7 +1963,7 @@ function payrollStatusInfo(month = getSelectedMonth()) {
       detail: `${report.employeeCount || 0} payslip(s) generated on ${formatDateTime(report.generatedAt)}. Net payout currently reads ${formatCurrency(summary.net)}.`,
     };
   }
-  if (dirtyPayrollEmployeeIds.size || pendingSaveTimer || saveInFlight || saveQueued) {
+  if (dirtyPayrollEmployeeIds.size || pendingPayrollSave || payrollSaveInFlight) {
     return {
       label: "Draft",
       className: "status-pill leave",
@@ -1978,9 +1998,7 @@ function dashboardAttentionItems(month = getSelectedMonth()) {
 
 function dashboardPayrollDistribution(month = getSelectedMonth()) {
   const groups = new Map();
-  for (const record of currentRecords) {
-    if (!isPayrollVisibleForMonth(record, month)) continue;
-    const calc = computePayroll(record, month);
+  for (const { record, calc } of getPayrollEntries(month)) {
     const label = String(record.designation || "").trim() || "Unassigned";
     const existing = groups.get(label) || { label, net: 0, deductions: 0, advance: 0, employees: 0 };
     existing.net += Math.max(0, calc.netSalary || 0);
@@ -2204,12 +2222,19 @@ function renderPayrollWorkflow() {
 
 function applyGeneratedPayrollResponse(response) {
   if (!response.report) return;
-  activePayrollReportId = Number(response.report.id);
+  const reportId = Number(response.report.id);
+  const index = payrollReports.findIndex((report) => Number(report.id) === reportId);
+  const lastSaved = payrollReports[index]?.generatedAt;
+  if (lastSaved && Date.parse(lastSaved) > Date.parse(response.report.generatedAt)) return;
+  activePayrollReportId = reportId;
   activePayrollReportSnapshot = response.snapshot || null;
-  const index = payrollReports.findIndex((report) => Number(report.id) === activePayrollReportId);
   if (index >= 0) payrollReports[index] = response.report;
   else payrollReports.unshift(response.report);
   payrollReports.sort((a, b) => String(b.month).localeCompare(String(a.month)));
+  savedPayrollDeductions = payrollDeductionsByEmployee(response.snapshot?.records);
+  const editor = SELECTORS.payrollBody.querySelector("[data-index]");
+  const record = currentRecords[Number(editor?.dataset.index)];
+  if (record) updateSavedDeductionNotice(editor, record);
   renderGeneratedPayrollReports();
   renderReportsSummary();
   renderDashboardInsights();
@@ -2219,34 +2244,45 @@ function applyGeneratedPayrollResponse(response) {
 }
 
 const pendingPayslipGenerations = new Set();
+const pendingBulkPayslipGenerations = new Set();
 
 async function generatePayslipForCurrentRecord(index) {
-  const currentRecord = currentRecords[index];
-  if (!currentRecord) return;
-  const record = { ...currentRecord };
+  const record = currentRecords[index];
+  if (!record) return;
+  const employeeId = record.employeeId;
+  const employeeName = record.employeeName || employeeId;
   const month = getSelectedMonth();
   const companyId = getSelectedCompanyId();
-  const requestKey = `${companyId}:${month}:${record.employeeId}`;
+  const token = authToken;
+  const requestKey = `${companyId}:${month}:${employeeId}`;
   if (pendingPayslipGenerations.has(requestKey)) return;
 
-  showAppMessage("Generating payslip...");
   pendingPayslipGenerations.add(requestKey);
+  setPayslipGenerationButton();
+  let response;
   try {
     await flushPendingSave();
-    const response = await apiRequest("/api/payroll-reports/generate-entry", {
+    if (authToken !== token) return;
+    response = await apiRequest("/api/payroll-reports/generate-entry", {
       method: "POST",
-      body: { companyId, month, employeeId: record.employeeId },
+      body: { companyId, month, employeeId },
     });
-    // A response for a previous workspace must not replace the current report.
-    if (Number(getSelectedCompanyId()) === Number(companyId) && getSelectedMonth() === month) {
-      applyGeneratedPayrollResponse(response);
-      renderPayrollWorkflow();
-      showAppMessage(`Payslip generated for ${record.employeeName || record.employeeId}.`);
+    if (!response.report?.id || String(response.generatedEmployeeId) !== String(employeeId)) {
+      throw new Error("The server did not confirm that the payslip was saved. Please retry.");
     }
   } catch (error) {
-    showAppMessage(`Payslip generation failed: ${error.message || "Please retry."}`);
+    if (authToken === token) showAppMessage(`Payslip generation failed: ${error.message || "Please retry."}`);
+    return;
   } finally {
     pendingPayslipGenerations.delete(requestKey);
+    setPayslipGenerationButton();
+  }
+
+  if (authToken !== token) return;
+  showPayslipNotification(`Payslip generated for ${employeeName}.`);
+  if (getSelectedCompanyId() === companyId && getSelectedMonth() === month) {
+    applyGeneratedPayrollResponse(response);
+    renderPayrollWorkflow();
   }
 }
 
@@ -2255,23 +2291,43 @@ async function generatePayslipsForEntries(entries) {
     showAppMessage("No visible payroll employees to generate.");
     return;
   }
+  const month = getSelectedMonth();
+  const companyId = getSelectedCompanyId();
+  const token = authToken;
+  const requestKey = `${companyId}:${month}`;
+  if (pendingBulkPayslipGenerations.has(requestKey)) return;
+  pendingBulkPayslipGenerations.add(requestKey);
+  setBulkPayslipGenerationButton();
+  let response;
   try {
     await flushPendingSave();
-    const month = getSelectedMonth();
-    const response = await apiRequest("/api/payroll-reports/generate", {
+    if (authToken !== token) return;
+    response = await apiRequest("/api/payroll-reports/generate", {
       method: "POST",
       body: {
-        companyId: getSelectedCompanyId(),
+        companyId,
         month,
         employeeIds: entries.map((item) => item.record.employeeId),
       },
     });
-    applyGeneratedPayrollResponse(response);
-    const generated = Number(response.generatedCount || entries.length);
-    renderPayrollWorkflow();
-    showAppMessage(`${generated} visible payslip(s) generated for ${formatMonth(month)}.`);
+    if (!response.report?.id) throw new Error("The server did not confirm that the payslips were saved. Please retry.");
   } catch (error) {
-    showAppMessage(error.message);
+    if (authToken === token) showAppMessage(`Payslip generation failed: ${error.message || "Please retry."}`);
+    return;
+  } finally {
+    pendingBulkPayslipGenerations.delete(requestKey);
+    setBulkPayslipGenerationButton();
+  }
+
+  if (authToken !== token) return;
+  const generated = Number(response.generatedCount || entries.length);
+  const employee = entries[0].record;
+  showPayslipNotification(generated === 1
+    ? `Payslip generated for ${employee.employeeName || employee.employeeId}.`
+    : `${generated} payslips generated for ${formatMonth(month)}.`);
+  if (getSelectedCompanyId() === companyId && getSelectedMonth() === month) {
+    applyGeneratedPayrollResponse(response);
+    renderPayrollWorkflow();
   }
 }
 
@@ -2696,7 +2752,7 @@ function wireAppActions() {
   wireCompanyActions();
 
   window.addEventListener("beforeunload", (event) => {
-    if (saveInFlight || pendingSaveTimer || saveQueued) {
+    if (pendingPayrollSave || payrollSaveInFlight) {
       event.preventDefault();
       event.returnValue = "Changes are still saving to the cloud. Please wait a moment before leaving.";
     }
@@ -2756,11 +2812,21 @@ function wireAppActions() {
   setReportPanel(preferredReportPanelFromStorage());
 
   SELECTORS.monthPicker.addEventListener("change", async () => {
-    await flushPendingSave();
+    const month = getSelectedMonth();
+    const companyId = getSelectedCompanyId();
+    try {
+      await flushPendingSave();
+    } catch (error) {
+      if (getSelectedMonth() !== month || getSelectedCompanyId() !== companyId) return;
+      if (payrollRecordScope) SELECTORS.monthPicker.value = payrollRecordScope.month;
+      showAppMessage(`Save failed. Payroll month was kept while changes retry. ${error.message}`);
+      return;
+    }
+    if (getSelectedMonth() !== month || getSelectedCompanyId() !== companyId) return;
     activePayrollReportId = null;
     activePayrollReportSnapshot = null;
     selectedGeneratedPayslipsByReport = new Map();
-    await loadMonthRecords();
+    if (!await loadMonthRecords()) return;
     await loadPayrollReports();
     renderEmployeeTable();
   });
@@ -2775,6 +2841,7 @@ function wireAppActions() {
   });
 
   SELECTORS.exportCsvBtn.addEventListener("click", () => {
+    if (!payrollEditorIsCurrent()) return showAppMessage("Wait for the selected payroll month to load before exporting.");
     const month = getSelectedMonth();
     const csv = makeCsv(currentRecords, month);
     downloadBlob(
@@ -2786,6 +2853,7 @@ function wireAppActions() {
   });
 
   SELECTORS.exportExcelBtn.addEventListener("click", () => {
+    if (!payrollEditorIsCurrent()) return showAppMessage("Wait for the selected payroll month to load before exporting.");
     const month = getSelectedMonth();
     const excelXml = makeExcelSpreadsheet(currentRecords, month);
     downloadBlob(
@@ -2817,6 +2885,7 @@ function wireAppActions() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
+      await flushPendingSave();
       await apiRequest("/api/payroll/restore", {
         method: "POST",
         body: parsed,
@@ -2835,9 +2904,21 @@ function wireAppActions() {
   });
 
   SELECTORS.logoutBtn.addEventListener("click", async () => {
+    try {
+      await flushPendingSave();
+    } catch (error) {
+      showAppMessage(`Save failed. Wait for payroll changes to save before logging out. ${error.message}`);
+      return;
+    }
     setToken("");
     currentRecords = [];
+    SELECTORS.payslipNotifications?.replaceChildren();
+    payrollRecordScope = null;
+    payrollLoadRequest = null;
+    savedPayrollDeductions.clear();
+    dirtyPayrollEmployeeIds.clear();
     employeeMaster = [];
+    employeeMasterCompanyId = null;
     designationPresets = [];
     payrollReports = [];
     activePayrollReportId = null;
@@ -2865,36 +2946,27 @@ function wireAppActions() {
     if (!row) return;
     const index = Number(row.dataset.index);
     const field = target.dataset.field;
-    if (Number.isNaN(index) || !field || !currentRecords[index]) return;
+    const record = currentRecords[index];
+    if (!payrollEditorIsCurrent() || !field || !record) return;
 
-    currentRecords[index][field] = target.value;
-    markPayrollDirty(currentRecords[index]);
+    record[field] = target.value;
+    markPayrollDirty(record);
     scheduleSave(false);
+    updatePayrollEntryTotals(row, record, getSelectedMonth());
+    if (field === "increment") updatePayrollIncrementBadge();
   });
 
   SELECTORS.payrollBody.addEventListener("change", (event) => {
     const target = event.target;
-    if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
-      if (!(target instanceof HTMLSelectElement)) return;
-    }
-    const row = target.closest("[data-index]");
-    if (!row) return;
-    const index = Number(row.dataset.index);
-    if (Number.isNaN(index) || !currentRecords[index]) return;
-
-    if (target instanceof HTMLSelectElement && target.dataset.action === "pick-record") {
+    if (payrollEditorIsCurrent() && target instanceof HTMLSelectElement && target.dataset.action === "pick-record") {
       activePayrollEmployeeId = target.value || "";
       renderPayrollTable();
-      return;
     }
-
-    renderPayrollTable();
-    scheduleSave(true);
   });
 
   SELECTORS.payrollBody.addEventListener("click", async (event) => {
     const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
+    if (!payrollEditorIsCurrent() || !(target instanceof HTMLElement)) return;
     const button = target.closest("button");
     if (!button) return;
     const row = button.closest("[data-index]");
@@ -2903,6 +2975,16 @@ function wireAppActions() {
     if (Number.isNaN(index) || !currentRecords[index]) return;
 
     const action = button.dataset.action;
+    if (action === "use-saved-deduction") {
+      const record = currentRecords[index];
+      const savedDeduction = getSavedDeductionDifference(record);
+      if (savedDeduction == null || !canOverridePayrollMonth()) return;
+      record.deductionEntered = savedDeduction;
+      markPayrollDirty(record);
+      scheduleSave(true);
+      renderPayrollTable();
+      return;
+    }
     if (action === "previous-record" || action === "next-record") {
       const entries = getFilteredPayrollEntries();
       const currentPosition = entries.findIndex((item) => item.index === index);
@@ -2950,7 +3032,7 @@ function wireAppActions() {
   SELECTORS.payrollReviewPanel?.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
-    if (target.id !== "generateVisiblePayslipsBtn") return;
+    if (!payrollEditorIsCurrent() || target.id !== "generateVisiblePayslipsBtn") return;
     generatePayslipsForEntries(getFilteredPayrollEntries());
   });
 
@@ -3074,10 +3156,11 @@ function wireSettingsActions() {
 
   SELECTORS.settingsPayrollMonthMode?.addEventListener("change", async () => {
     const mode = SELECTORS.settingsPayrollMonthMode.value === "current" ? "current" : "previous";
-    localStorage.setItem(STORAGE_KEYS.payrollMonthMode, mode);
-    setDefaultMonth();
     try {
-      await loadMonthRecords();
+      await flushPendingSave();
+      localStorage.setItem(STORAGE_KEYS.payrollMonthMode, mode);
+      setDefaultMonth();
+      if (!await loadMonthRecords()) return;
       setSettingsMessage(
         mode === "previous"
           ? "Payroll view now defaults to previous month. Example: in April, payroll opens March."
@@ -3089,6 +3172,7 @@ function wireSettingsActions() {
           : "Payroll will open on the current month by default."
       );
     } catch (error) {
+      hydratePayrollMonthModeSetting();
       const message = settingsApiErrorMessage(error);
       setSettingsMessage(message);
       showAppMessage(message);
@@ -3364,6 +3448,7 @@ function wireSettingsActions() {
 
       if (btn) btn.textContent = "Importing... 1%";
       setImportSummary(`Rows analyzed: ${analyzed.totalRows}. Importing... 1%${monthPreview ? `\n${monthPreview}` : ""}`);
+      await flushPendingSave();
       await importLegacyAnalysis(analyzed, ({ percent, label }) => {
         const safePercent = Math.max(1, Math.min(100, Number(percent) || 1));
         if (btn) btn.textContent = `Importing... ${safePercent}%`;
@@ -3478,12 +3563,21 @@ function revealPayrollSectionsForRow(row) {
 
 function wireCompanyActions() {
   SELECTORS.companyPicker.addEventListener("change", async () => {
-    await flushPendingSave();
-    activeCompanyId = Number(SELECTORS.companyPicker.value) || null;
+    const companyId = Number(SELECTORS.companyPicker.value);
+    try {
+      await flushPendingSave();
+    } catch (error) {
+      if (Number(SELECTORS.companyPicker.value) !== companyId) return;
+      SELECTORS.companyPicker.value = String(getSelectedCompanyId());
+      showAppMessage(`Save failed. Payroll company was kept while changes retry. ${error.message}`);
+      return;
+    }
+    if (Number(SELECTORS.companyPicker.value) !== companyId) return;
+    activeCompanyId = companyId;
     activePayrollReportId = null;
     activePayrollReportSnapshot = null;
-    await loadEmployees();
-    await loadMonthRecords();
+    const [loadedPayroll] = await Promise.all([loadMonthRecords(), loadEmployees()]);
+    if (!loadedPayroll || companyId !== getSelectedCompanyId()) return;
     await loadDesignationPresets();
     await loadPayrollReports();
     await loadEmployeeVerifications();
@@ -3885,8 +3979,7 @@ function getActiveCompany() {
   };
 }
 
-function payrollMonthUrl(month) {
-  const companyId = getSelectedCompanyId();
+function payrollMonthUrl(month, companyId = getSelectedCompanyId()) {
   return `/api/payroll/${month}?companyId=${companyId}`;
 }
 
@@ -3928,12 +4021,38 @@ async function loadCompanies() {
   hydrateSettingsCompany();
 }
 
+function payrollScopeIsSelected(scope) {
+  return scope?.month === getSelectedMonth() && scope.companyId === getSelectedCompanyId();
+}
+
+function payrollEditorIsCurrent() {
+  return !payrollLoadRequest && payrollScopeIsSelected(payrollRecordScope);
+}
+
+function payrollDeductionsByEmployee(records) {
+  const deductions = new Map();
+  for (const record of Array.isArray(records) ? records : []) {
+    const amount = toMoney(record.deductionEntered);
+    if (record.employeeId && amount > 0) deductions.set(String(record.employeeId), amount);
+  }
+  return deductions;
+}
+
 async function loadMonthRecords() {
   const month = getSelectedMonth();
+  const companyId = getSelectedCompanyId();
+  const scope = { month, companyId };
+  payrollLoadRequest = scope;
+  const isLatest = () => payrollLoadRequest === scope && payrollScopeIsSelected(scope);
+  renderPayrollTable();
   try {
-    const response = await apiRequest(payrollMonthUrl(month));
+    await flushPendingSave();
+    if (!isLatest()) return false;
+    const response = await apiRequest(payrollMonthUrl(month, companyId));
+    if (!isLatest()) return false;
+    const employees = employeeMasterCompanyId === companyId ? employeeMaster : [];
     currentRecords = (Array.isArray(response.records) ? response.records : []).map((record) => {
-      const employee = employeeMaster.find((item) => String(item.employeeId) === String(record.employeeId));
+      const employee = employees.find((item) => String(item.employeeId) === String(record.employeeId));
       if (!employee) return record;
 
       const masterSalary = Number(employee.baseSalary || 0);
@@ -3952,6 +4071,9 @@ async function loadMonthRecords() {
         terminatedOn: monthStatus.terminatedOn,
       };
     });
+    payrollRecordScope = scope;
+    savedPayrollDeductions = payrollDeductionsByEmployee(response.savedDeductions);
+    payrollLoadRequest = null;
     const visible = currentRecords.filter((record) => isPayrollVisibleForMonth(record, month));
     if (!visible.some((record) => String(record.employeeId) === String(activePayrollEmployeeId))) {
       activePayrollEmployeeId = visible[0]?.employeeId || "";
@@ -3960,13 +4082,18 @@ async function loadMonthRecords() {
     setSaveStatus("All changes saved.");
     renderPayrollWorkflow();
     renderDashboardInsights();
+    return true;
   } catch (error) {
-    currentRecords = [];
-    activePayrollEmployeeId = "";
+    if (!isLatest()) return false;
+    payrollLoadRequest = null;
+    if (!pendingPayrollSave && !payrollSaveInFlight) setSaveStatus("Payroll records failed to load.");
     renderPayrollTable();
     renderPayrollWorkflow();
     renderDashboardInsights();
     showAppMessage(error.message);
+    return false;
+  } finally {
+    if (payrollLoadRequest === scope) payrollLoadRequest = null;
   }
 }
 
@@ -4526,6 +4653,8 @@ function renderPayrollTotalsAndReview(entries, allEntries, month) {
   if (!SELECTORS.payrollReviewPanel) return;
   const warnings = entries.flatMap((item) => payrollValidationWarnings(item.record, item.calc, month));
   const generated = getCurrentMonthPayrollReport();
+  const isGenerating = pendingBulkPayslipGenerations.has(`${getSelectedCompanyId()}:${month}`);
+  const generateLabel = `Generate ${visibleCount} payslip${visibleCount === 1 ? "" : "s"}`;
   SELECTORS.payrollReviewPanel.innerHTML = `
     <div class="payroll-review-toolbar">
       <div class="payroll-review-period">
@@ -4544,10 +4673,29 @@ function renderPayrollTotalsAndReview(entries, allEntries, month) {
               : "<p>No payroll warnings for the visible employees.</p>"}
           </div>
         </details>
-        <button id="generateVisiblePayslipsBtn" type="button" ${entries.length ? "" : "disabled"}>Generate ${visibleCount} payslip${visibleCount === 1 ? "" : "s"}</button>
+        <button id="generateVisiblePayslipsBtn" type="button" data-count="${visibleCount}" data-label="${generateLabel}" aria-busy="${isGenerating}" ${isGenerating || !visibleCount ? "disabled" : ""}>${isGenerating ? "Generating…" : generateLabel}</button>
       </div>
     </div>
   `;
+}
+
+function setBulkPayslipGenerationButton() {
+  const button = SELECTORS.payrollReviewPanel?.querySelector("#generateVisiblePayslipsBtn");
+  if (!button) return;
+  const pending = pendingBulkPayslipGenerations.has(`${getSelectedCompanyId()}:${getSelectedMonth()}`);
+  button.disabled = pending || Number(button.dataset.count) === 0;
+  button.setAttribute("aria-busy", String(pending));
+  button.textContent = pending ? "Generating…" : button.dataset.label;
+}
+
+function setPayslipGenerationButton() {
+  const button = SELECTORS.payrollBody.querySelector('[data-action="payslip"]');
+  const record = currentRecords[Number(button?.closest("[data-index]")?.dataset.index)];
+  if (!record) return;
+  const pending = pendingPayslipGenerations.has(`${getSelectedCompanyId()}:${getSelectedMonth()}:${record.employeeId}`);
+  button.disabled = pending;
+  button.setAttribute("aria-busy", String(pending));
+  button.textContent = pending ? "Generating…" : "Generate payslip";
 }
 
 function markPayrollDirty(record) {
@@ -4569,6 +4717,7 @@ function canOverridePayrollMonth(month = getSelectedMonth()) {
 }
 
 function applyBulkPayrollValue(field, input, mode = "set") {
+  if (!payrollEditorIsCurrent()) return;
   if (!canOverridePayrollMonth()) {
     showAppMessage("Bulk edits are locked for this payroll month.");
     return;
@@ -4594,8 +4743,64 @@ function applyBulkPayrollValue(field, input, mode = "set") {
   showAppMessage(`Bulk ${field} applied to ${entries.length} visible employee(s).`);
 }
 
+function getSavedDeductionDifference(record) {
+  const amount = savedPayrollDeductions.get(String(record.employeeId));
+  return amount !== undefined && amount !== toMoney(record.deductionEntered) ? amount : null;
+}
+
+function updateSavedDeductionNotice(editor, record) {
+  const notice = editor.querySelector("[data-saved-deduction]");
+  const amount = getSavedDeductionDifference(record);
+  notice.hidden = amount === null;
+  notice.querySelector("strong").textContent = amount === null ? "" : formatCurrency(amount);
+}
+
+function updatePayrollEntryTotals(editor, record, month) {
+  const calc = computePayroll(record, month);
+  for (const readout of editor.querySelectorAll("[data-payroll-value]")) {
+    const key = readout.dataset.payrollValue;
+    const prefix = readout.hasAttribute("data-payroll-minus") ? "− " : "";
+    const value = key === "workedDays" ? formatNumberValue(calc[key]) : formatCurrency(calc[key]);
+    readout.textContent = prefix + value;
+    if (key === "advanceRemained") readout.classList.toggle("payroll-advance-pending", calc.advanceRemained > 0);
+  }
+  const zeroPay = editor.querySelector(".payroll-zero-pay-note");
+  zeroPay.textContent = payrollZeroSalaryReason(record, calc, month);
+  zeroPay.hidden = !zeroPay.textContent;
+  editor.classList.add("payroll-entry-dirty");
+  updateSavedDeductionNotice(editor, record);
+  const entries = getPayrollEntries(month);
+  renderPayrollTotalsAndReview(entries.filter((entry) => payrollEntryMatchesControls(entry, month)), entries, month);
+  updateMetrics(entries.map((entry) => entry.calc));
+}
+
+function updatePayrollIncrementBadge() {
+  if (!payrollEditorIsCurrent()) return;
+  const editor = SELECTORS.payrollBody.querySelector(".payroll-entry-card");
+  const record = currentRecords[Number(editor?.dataset.index)];
+  const badge = editor?.querySelector("[data-payroll-increment]");
+  if (!record || !badge) return;
+
+  const { companyId, month } = payrollRecordScope;
+  const earlierRows = (window.allPayrollRecords || []).filter((row) =>
+    Number(row.companyId || row.company_id || 1) === companyId
+    && String(row.employeeId) === String(record.employeeId)
+    && String(row.month || "") < month
+  );
+  const [latest] = getSalaryIncrements([...earlierRows, { month, increment: record.increment }]);
+  badge.hidden = !latest;
+  badge.textContent = latest ? `Last increment · ${formatMonth(latest.month)} · +${formatCurrency(Number(latest.increment))}` : "";
+}
+
 function renderPayrollTable() {
   const month = getSelectedMonth();
+  if (!payrollEditorIsCurrent()) {
+    SELECTORS.payrollBody.innerHTML = payrollLoadRequest
+      ? '<div class="empty" role="status">Loading payroll records…</div>'
+      : '<div class="empty">Payroll records are unavailable.</div>';
+    renderPayrollTotalsAndReview([], [], month);
+    return;
+  }
   const allowOverride = canOverridePayrollMonth(month);
   const allVisibleRecords = getPayrollEntries(month);
   const visibleRecords = allVisibleRecords.filter((item) => payrollEntryMatchesControls(item, month));
@@ -4620,6 +4825,7 @@ function renderPayrollTable() {
   activePayrollEmployeeId = record.employeeId || "";
   const calc = computePayroll(record, month);
   const zeroSalaryReason = payrollZeroSalaryReason(record, calc, month);
+  const savedDeduction = getSavedDeductionDifference(record);
   const status = String(record.employeeStatus || "working").toLowerCase();
   const statusLabel = status === "leave"
     ? "On Leave"
@@ -4659,6 +4865,7 @@ function renderPayrollTable() {
             <div class="payroll-employee-heading">
               <h3>${escapeHtml(record.employeeName || "Unnamed employee")}</h3>
               <span class="${badgeClass}">${escapeHtml(statusLabel)}</span>
+              <span class="payroll-increment-badge" data-payroll-increment hidden></span>
             </div>
             <p>${escapeHtml(record.designation || "No designation")} <span aria-hidden="true">·</span> ${escapeHtml(record.employeeId || "—")}</p>
             ${statusDetail ? `<p class="payroll-status-detail">${escapeHtml(statusDetail)}</p>` : ""}
@@ -4685,7 +4892,7 @@ function renderPayrollTable() {
                 <input class="field-increment" data-field="increment" type="number" min="0" step="0.01" value="${toRaw(record.increment)}" ${calc.blocked || !allowOverride ? "disabled" : ""} />
                 ${!allowOverride ? '<span class="field-note">Locked for this payroll month</span>' : ''}
               </label>
-              <div class="payroll-readout payroll-readout-emphasis"><span>Gross salary</span><strong>${formatCurrency(calc.grossSalary)}</strong><small>Current salary + increment</small></div>
+              <div class="payroll-readout payroll-readout-emphasis"><span>Gross salary</span><strong data-payroll-value="grossSalary">${formatCurrency(calc.grossSalary)}</strong><small>Current salary + increment</small></div>
             </div>
           </section>
 
@@ -4702,7 +4909,11 @@ function renderPayrollTable() {
                 <span class="field-note">${allowOverride ? "Amount to recover from this salary" : "Locked for this payroll month"}</span>
               </label>
             </div>
-            <p class="payroll-section-note">Total advance before recovery <strong>${formatCurrency(calc.totalAdvance)}</strong></p>
+            <div data-saved-deduction ${savedDeduction === null ? "hidden" : ""}>
+              <p class="field-note">Advance deduction on saved payslip <strong>${savedDeduction === null ? "" : formatCurrency(savedDeduction)}</strong></p>
+              ${allowOverride ? '<button type="button" class="ghost" data-action="use-saved-deduction">Use saved deduction</button>' : ""}
+            </div>
+            <p class="payroll-section-note">Total advance before recovery <strong data-payroll-value="totalAdvance">${formatCurrency(calc.totalAdvance)}</strong></p>
           </section>
 
           <section class="payroll-editor-section payroll-section-attendance" aria-labelledby="payrollAttendanceHeading">
@@ -4712,17 +4923,17 @@ function renderPayrollTable() {
                 <input class="field-absent" data-field="daysAbsent" type="number" min="0" max="${calc.systemWorkedDays}" step="1" value="${toRaw(record.daysAbsent)}" ${allowOverride ? "" : "readonly"} />
                 <span class="field-note">${allowOverride ? `Up to ${formatNumberValue(calc.systemWorkedDays)} payable work days` : "Locked for this payroll month"}</span>
               </label>
-              <div class="payroll-readout"><span>Worked days</span><strong>${formatNumberValue(calc.workedDays)} <small>of ${calc.monthDays} days</small></strong><small>After status dates and manual absences</small></div>
+              <div class="payroll-readout"><span>Worked days</span><strong><span data-payroll-value="workedDays">${formatNumberValue(calc.workedDays)}</span> <small>of ${calc.monthDays} days</small></strong><small>After status dates and manual absences</small></div>
             </div>
             <details class="payroll-calculation-details">
               <summary>View attendance calculation</summary>
               <div class="payroll-calculation-content">
                 <p>${escapeHtml(payrollWorkedDaysNote(record, calc))}</p>
-                <div class="payroll-summary-line"><span>Salary for ${formatNumberValue(calc.workedDays)} worked days</span><strong>${formatCurrency(calc.payableSalary)}</strong></div>
-                <div class="payroll-summary-line"><span>Prorated absence deduction</span><strong>${formatCurrency(calc.proratedAbsenceDeduction)}</strong></div>
+                <div class="payroll-summary-line"><span>Salary for <span data-payroll-value="workedDays">${formatNumberValue(calc.workedDays)}</span> worked days</span><strong data-payroll-value="payableSalary">${formatCurrency(calc.payableSalary)}</strong></div>
+                <div class="payroll-summary-line"><span>Prorated absence deduction</span><strong data-payroll-value="proratedAbsenceDeduction">${formatCurrency(calc.proratedAbsenceDeduction)}</strong></div>
               </div>
             </details>
-            ${zeroSalaryReason ? `<p class="payroll-zero-pay-note" role="note">${escapeHtml(zeroSalaryReason)}</p>` : ""}
+            <p class="payroll-zero-pay-note" role="note" ${zeroSalaryReason ? "" : "hidden"}>${escapeHtml(zeroSalaryReason)}</p>
           </section>
 
           <section class="payroll-editor-section payroll-section-notes" aria-labelledby="payrollNotesHeading">
@@ -4734,21 +4945,21 @@ function renderPayrollTable() {
         <aside class="payroll-pay-summary" aria-label="Employee pay summary">
           <div class="payroll-net-card">
             <p>Net salary in hand</p>
-            <strong>${formatCurrency(calc.netSalary)}</strong>
+            <strong data-payroll-value="netSalary">${formatCurrency(calc.netSalary)}</strong>
             <span>For ${escapeHtml(formatMonth(month))}</span>
           </div>
           <div class="payroll-summary-card">
             <h4>Salary breakdown</h4>
-            <div class="payroll-summary-line"><span>Gross salary</span><strong>${formatCurrency(calc.grossSalary)}</strong></div>
-            <div class="payroll-summary-line"><span>Absence deduction</span><strong>− ${formatCurrency(calc.proratedAbsenceDeduction)}</strong></div>
-            <div class="payroll-summary-line"><span>Advance recovered</span><strong>− ${formatCurrency(calc.deductionApplied)}</strong></div>
+            <div class="payroll-summary-line"><span>Gross salary</span><strong data-payroll-value="grossSalary">${formatCurrency(calc.grossSalary)}</strong></div>
+            <div class="payroll-summary-line"><span>Absence deduction</span><strong data-payroll-value="proratedAbsenceDeduction" data-payroll-minus>− ${formatCurrency(calc.proratedAbsenceDeduction)}</strong></div>
+            <div class="payroll-summary-line"><span>Advance recovered</span><strong data-payroll-value="deductionApplied" data-payroll-minus>− ${formatCurrency(calc.deductionApplied)}</strong></div>
             <p class="payroll-summary-equation">After absence deductions and advance recovery.</p>
           </div>
           <div class="payroll-summary-card payroll-advance-card">
             <h4>Advance balance</h4>
             <div class="payroll-summary-line"><span>Old Advance taken</span><strong>${formatCurrency(calc.oldAdvanceTaken)}</strong></div>
-            <div class="payroll-summary-line"><span>Extra advance</span><strong>${formatCurrency(calc.extraAdvanceAdded)}</strong></div>
-            <div class="payroll-summary-line payroll-summary-total"><span>Advance remaining</span><strong class="${calc.advanceRemained > 0 ? "payroll-advance-pending" : ""}">${formatCurrency(calc.advanceRemained)}</strong></div>
+            <div class="payroll-summary-line"><span>Extra advance</span><strong data-payroll-value="extraAdvanceAdded">${formatCurrency(calc.extraAdvanceAdded)}</strong></div>
+            <div class="payroll-summary-line payroll-summary-total"><span>Advance remaining</span><strong data-payroll-value="advanceRemained" class="${calc.advanceRemained > 0 ? "payroll-advance-pending" : ""}">${formatCurrency(calc.advanceRemained)}</strong></div>
           </div>
           <div class="payroll-summary-actions">
             <button data-action="payslip" class="payroll-generate-button" type="button">Generate payslip</button>
@@ -4760,6 +4971,8 @@ function renderPayrollTable() {
   `;
 
   renderPayrollTotalsAndReview(visibleRecords, allVisibleRecords, month);
+  setPayslipGenerationButton();
+  updatePayrollIncrementBadge();
   updateMetrics(allVisibleRecords.map((item) => item.calc));
 }
 
@@ -4777,38 +4990,41 @@ function updateMetrics(computedRecords) {
 }
 
 function scheduleSave(immediate) {
+  if (!payrollRecordScope) return;
+  pendingPayrollSave = {
+    scope: payrollRecordScope,
+    records: currentRecords.map((record) => ({ ...record })),
+  };
   setSaveStatus("Saving changes...");
-
-  if (pendingSaveTimer) {
-    clearTimeout(pendingSaveTimer);
-    pendingSaveTimer = null;
-  }
+  clearTimeout(pendingSaveTimer);
+  pendingSaveTimer = null;
 
   if (immediate) {
-    persistRecords();
-    return;
+    runScheduledPayrollSave();
+  } else {
+    pendingSaveTimer = setTimeout(runScheduledPayrollSave, 600);
   }
+}
 
-  pendingSaveTimer = setTimeout(() => {
-    pendingSaveTimer = null;
-    persistRecords();
-  }, 600);
+function runScheduledPayrollSave() {
+  // Persisted edits stay queued after a failed request and retry automatically.
+  flushPendingSave().catch(() => {});
 }
 
 async function flushPendingSave() {
-  if (pendingSaveTimer) {
+  while (payrollSaveInFlight || pendingPayrollSave) {
     clearTimeout(pendingSaveTimer);
     pendingSaveTimer = null;
-    await persistRecords();
+    await (payrollSaveInFlight || persistRecords());
   }
 }
 
-function syncCurrentRecordsToAllPayroll() {
+function syncCurrentRecordsToAllPayroll(scope = payrollRecordScope, records = currentRecords) {
+  if (!scope) return;
   if (!window.allPayrollRecords) window.allPayrollRecords = [];
-  const month = getSelectedMonth();
-  const companyId = getSelectedCompanyId();
+  const { month, companyId } = scope;
   
-  for (const rec of currentRecords) {
+  for (const rec of records) {
     if (!rec.employeeId) continue;
     const calc = computePayroll(rec, month);
     const existingIdx = window.allPayrollRecords.findIndex(
@@ -4833,40 +5049,29 @@ function syncCurrentRecordsToAllPayroll() {
   }
 }
 
-async function persistRecords() {
-  if (saveInFlight) {
-    saveQueued = true;
-    return;
-  }
-
-  saveInFlight = true;
-  const month = getSelectedMonth();
-  syncCurrentRecordsToAllPayroll();
-
-  try {
-    await apiRequest(payrollMonthUrl(month), {
-      method: "PUT",
-      body: { records: currentRecords },
-    });
-    dirtyPayrollEmployeeIds.clear();
-    setSaveStatus("All changes saved.");
+function persistRecords() {
+  const save = pendingPayrollSave;
+  const { month, companyId } = save.scope;
+  pendingPayrollSave = null;
+  payrollSaveInFlight = apiRequest(payrollMonthUrl(month, companyId), {
+    method: "PUT",
+    body: { records: save.records },
+  }).then(() => {
+    syncCurrentRecordsToAllPayroll(save.scope, save.records);
+    if (!pendingPayrollSave) {
+      dirtyPayrollEmployeeIds.clear();
+      setSaveStatus("All changes saved.");
+    }
     renderDashboardInsights();
-    saveInFlight = false;
-    if (saveQueued) {
-      saveQueued = false;
-      persistRecords();
-    }
-  } catch (error) {
-    setSaveStatus("Network busy. Auto-retrying save...");
-    saveInFlight = false;
-    saveQueued = true;
-    if (!pendingSaveTimer) {
-      pendingSaveTimer = setTimeout(() => {
-        pendingSaveTimer = null;
-        persistRecords();
-      }, 4000);
-    }
-  }
+  }, (error) => {
+    pendingPayrollSave ||= save;
+    setSaveStatus("Save failed. Retrying payroll changes...");
+    if (!pendingSaveTimer) pendingSaveTimer = setTimeout(runScheduledPayrollSave, 4000);
+    throw error;
+  }).finally(() => {
+    payrollSaveInFlight = null;
+  });
+  return payrollSaveInFlight;
 }
 
 function pickRandomMessage(messages) {
@@ -7084,6 +7289,7 @@ async function apiRequest(url, options = {}, withAuth = true) {
 }
 
 function setToken(token) {
+  if (authToken !== (token || "")) window.allPayrollRecords = [];
   authToken = token || "";
   if (authToken) {
     localStorage.setItem(STORAGE_KEYS.authToken, authToken);
@@ -7203,6 +7409,23 @@ function showAppMessage(message) {
       }
     }, 3200);
   }
+}
+
+function showPayslipNotification(message) {
+  const region = SELECTORS.payslipNotifications;
+  if (!region) return;
+
+  const notification = document.createElement("div");
+  notification.className = "payslip-notification";
+  const icon = document.createElement("span");
+  icon.className = "payslip-notification-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = "✓";
+  const label = document.createElement("span");
+  label.textContent = message;
+  notification.append(icon, label);
+  region.prepend(notification);
+  setTimeout(() => notification.remove(), 4500);
 }
 
 function applyStatusTone(element, message) {

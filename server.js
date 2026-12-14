@@ -1165,10 +1165,10 @@ function parseSnapshotJson(value) {
   }
 }
 
-async function buildPayrollReportSnapshot(month, companyId) {
+async function buildPayrollReportSnapshot(month, companyId, employeeId = "") {
   const [company, records] = await Promise.all([
     store.getCompanyById(companyId),
-    listMergedPayrollMonthRecords(month, companyId),
+    listMergedPayrollMonthRecords(month, companyId, employeeId),
   ]);
 
   return {
@@ -1182,15 +1182,18 @@ async function buildPayrollReportSnapshot(month, companyId) {
   };
 }
 
-async function listMergedPayrollMonthRecords(month, companyId) {
-  const [rows, employees, allCompanyRows] = await Promise.all([
-    store.listPayrollByMonthCompany(month, companyId),
+async function listMergedPayrollMonthRecords(month, companyId, selectedEmployeeId = "") {
+  const [monthRows, employees, history] = await Promise.all([
+    selectedEmployeeId ? null : store.listPayrollByMonthCompany(month, companyId),
     store.listEmployeesByCompany(companyId),
-    store.listPayrollEntriesAll(),
+    selectedEmployeeId
+      ? store.listEmployeePayrollThroughMonth(companyId, selectedEmployeeId, month)
+      : store.listPayrollEntriesAll(),
   ]);
-  const companyPayrollRows = allCompanyRows.filter(
+  const companyPayrollRows = history.filter(
     (row) => Number(row.company_id) === Number(companyId)
   );
+  const rows = monthRows ?? companyPayrollRows.filter((row) => row.month === month);
   const salaryRowsByEmployeeId = new Map();
   for (const row of companyPayrollRows) {
     const employeeId = String(row.employee_id || "");
@@ -1216,6 +1219,7 @@ async function listMergedPayrollMonthRecords(month, companyId) {
 
   employees.forEach((employee, index) => {
     const employeeId = String(employee.employee_id || "");
+    if (selectedEmployeeId && selectedEmployeeId !== employeeId) return;
     const linked = byEmployeeId.get(employeeId) || null;
     const carriedAdvance = advanceLedger.latestAdvanceByEmployeeId.get(employeeId) ?? null;
     // Each payroll row is a salary checkpoint: its present salary plus that
@@ -1273,45 +1277,6 @@ async function listMergedPayrollMonthRecords(month, companyId) {
   }
 
   return records;
-}
-
-async function buildPayrollReportRecord(month, companyId, employeeId) {
-  const snapshot = await buildPayrollReportSnapshot(month, companyId);
-  const record = (snapshot.records || []).find((item) => String(item.employeeId || "") === String(employeeId || ""));
-  if (!record) return null;
-  return {
-    company: snapshot.company,
-    month: snapshot.month,
-    record,
-  };
-}
-
-async function ensurePayrollCheckedForMonth(month, companyId) {
-  const snapshot = await buildPayrollReportSnapshot(month, companyId);
-  if (!Array.isArray(snapshot.records) || snapshot.records.length === 0) {
-    const error = new Error("No payroll rows found for this month.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  const existing = await store.getPayrollReportByMonthCompany(month, companyId);
-  if (existing?.checked_at) {
-    return {
-      checkedAt: String(existing.checked_at || ""),
-      reportId: existing.id,
-      snapshot,
-      existingReport: existing,
-    };
-  }
-
-  const checkedAt = new Date().toISOString();
-  const result = await store.markPayrollChecked(month, companyId, checkedAt);
-  return {
-    checkedAt,
-    reportId: result.id,
-    snapshot,
-    existingReport: existing,
-  };
 }
 
 function createToken(user) {
@@ -2303,6 +2268,75 @@ app.post("/api/payroll-reports/check", authMiddleware, async (req, res) => {
   }
 });
 
+const pendingPayrollReportWrites = new Map();
+
+async function generatePayrollReport(month, companyId, employeeIds = null) {
+  const key = `${companyId}:${month}`;
+  const previousWrite = pendingPayrollReportWrites.get(key);
+  const selectedEmployeeId = employeeIds?.size === 1 ? employeeIds.values().next().value : "";
+  const existingReport = async () => {
+    // Concurrent requests must merge into the report left by the previous write.
+    await previousWrite?.catch(() => {});
+    return store.getPayrollReportByMonthCompany(month, companyId);
+  };
+  const write = Promise.allSettled([
+    buildPayrollReportSnapshot(month, companyId, selectedEmployeeId),
+    existingReport(),
+  ]).then(async ([payrollResult, reportResult]) => {
+    if (payrollResult.status === "rejected") throw payrollResult.reason;
+    if (reportResult.status === "rejected") throw reportResult.reason;
+    const snapshot = payrollResult.value;
+    const existing = reportResult.value;
+
+    let records = snapshot.records;
+    let generatedCount = records.length;
+    if (employeeIds) {
+      const selected = records.filter((record) => employeeIds.has(String(record.employeeId)));
+      if (selected.length !== employeeIds.size) {
+        throw Object.assign(new Error("Payroll record not found for a selected employee."), { statusCode: 404 });
+      }
+      const previousRecords = parseSnapshotJson(existing?.snapshot_json).records;
+      const merged = new Map((Array.isArray(previousRecords) ? previousRecords : [])
+        .map((record) => [String(record.employeeId || ""), record]));
+      selected.forEach((record) => merged.set(String(record.employeeId), record));
+      records = Array.from(merged.values()).sort((a, b) => Number(a.positionIndex || 0) - Number(b.positionIndex || 0));
+      generatedCount = selected.length;
+    } else if (!generatedCount) {
+      throw Object.assign(new Error("No payroll rows found for this month."), { statusCode: 400 });
+    }
+
+    const generatedAt = new Date().toISOString();
+    const checkedAt = String(existing?.checked_at || generatedAt);
+    const generatedSnapshot = { ...snapshot, records };
+    const saved = await store.savePayrollReportSnapshot(month, companyId, {
+      checkedAt,
+      generatedAt,
+      employeeCount: records.length,
+      snapshot: generatedSnapshot,
+    }, existing);
+    if (!saved?.id) throw new Error("Payroll report could not be saved.");
+
+    return {
+      report: dbRowToPayrollReport({
+        id: saved.id,
+        company_id: companyId,
+        month,
+        checked_at: checkedAt,
+        generated_at: generatedAt,
+        employee_count: records.length,
+      }),
+      snapshot: generatedSnapshot,
+      generatedCount,
+    };
+  });
+  pendingPayrollReportWrites.set(key, write);
+  try {
+    return await write;
+  } finally {
+    if (pendingPayrollReportWrites.get(key) === write) pendingPayrollReportWrites.delete(key);
+  }
+}
+
 app.post("/api/payroll-reports/generate", authMiddleware, async (req, res) => {
   const month = String(req.body?.month || "");
   if (!isValidMonth(month)) {
@@ -2313,43 +2347,15 @@ app.post("/api/payroll-reports/generate", authMiddleware, async (req, res) => {
   const companyId = await resolveCompanyId(req, res, "body");
   if (!companyId) return;
 
+  const requestedIds = req.body?.employeeIds;
+  if (requestedIds !== undefined && (!Array.isArray(requestedIds) || !requestedIds.length)) {
+    return res.status(400).json({ error: "employeeIds must be a non-empty array." });
+  }
+  const employeeIds = requestedIds ? new Set(requestedIds.map((id) => sanitizeText(id, 60))) : null;
   try {
-    const ensured = await ensurePayrollCheckedForMonth(month, companyId);
-    let snapshot = ensured.snapshot;
-    const requestedIds = req.body?.employeeIds;
-    let generatedCount = snapshot.records.length;
-    if (requestedIds !== undefined) {
-      if (!Array.isArray(requestedIds) || !requestedIds.length) {
-        return res.status(400).json({ error: "employeeIds must be a non-empty array." });
-      }
-      const selectedIds = new Set(requestedIds.map((id) => sanitizeText(id, 60)));
-      const selectedRecords = snapshot.records.filter((record) => selectedIds.has(String(record.employeeId)));
-      if (selectedRecords.length !== selectedIds.size) {
-        return res.status(404).json({ error: "Payroll record not found for a selected employee." });
-      }
-      const previous = await store.getPayrollReportByMonthCompany(month, companyId);
-      const previousSnapshot = parseSnapshotJson(previous?.snapshot_json);
-      const previousRecords = Array.isArray(previousSnapshot.records) ? previousSnapshot.records : [];
-      const merged = new Map(previousRecords.map((record) => [String(record.employeeId), record]));
-      selectedRecords.forEach((record) => merged.set(String(record.employeeId), record));
-      snapshot = { ...snapshot, records: Array.from(merged.values()).sort((a, b) => Number(a.positionIndex || 0) - Number(b.positionIndex || 0)) };
-      generatedCount = selectedRecords.length;
-    }
-
-    const generatedAt = new Date().toISOString();
-    const saved = await store.savePayrollReportSnapshot(month, companyId, {
-      checkedAt: ensured.checkedAt,
-      generatedAt,
-      employeeCount: snapshot.records.length,
-      snapshot,
-    });
-    const report = await store.getPayrollReportByIdCompany(saved.id, companyId);
-    res.json({
-      report: report ? dbRowToPayrollReport(report) : null,
-      snapshot,
-      generatedCount,
-    });
-  } catch {
+    res.json(await generatePayrollReport(month, companyId, employeeIds));
+  } catch (error) {
+    if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message });
     res.status(500).json({ error: "Failed to generate payroll report." });
   }
 });
@@ -2370,39 +2376,8 @@ app.post("/api/payroll-reports/generate-entry", authMiddleware, async (req, res)
   if (!companyId) return;
 
   try {
-    const ensured = await ensurePayrollCheckedForMonth(month, companyId);
-    const record = ensured.snapshot.records.find((item) => String(item.employeeId) === employeeId);
-    const payload = record ? { company: ensured.snapshot.company, month, record } : null;
-    if (!payload?.record) {
-      res.status(404).json({ error: "Payroll record not found for this employee." });
-      return;
-    }
-
-    const existing = ensured.existingReport;
-    const existingSnapshot = parseSnapshotJson(existing?.snapshot_json);
-    const existingRecords = Array.isArray(existingSnapshot.records) ? existingSnapshot.records : [];
-    const mergedByEmployee = new Map(existingRecords.map((record) => [String(record.employeeId || ""), record]));
-    mergedByEmployee.set(String(payload.record.employeeId || ""), payload.record);
-    const records = Array.from(mergedByEmployee.values()).sort((a, b) => Number(a.positionIndex || 0) - Number(b.positionIndex || 0));
-
-    const snapshot = {
-      company: payload.company,
-      month: payload.month,
-      records,
-    };
-    const generatedAt = new Date().toISOString();
-    const saved = await store.savePayrollReportSnapshot(month, companyId, {
-      checkedAt: ensured.checkedAt,
-      generatedAt,
-      employeeCount: records.length,
-      snapshot,
-    });
-    const report = await store.getPayrollReportByIdCompany(saved.id, companyId);
-    res.json({
-      report: report ? dbRowToPayrollReport(report) : null,
-      snapshot,
-      generatedEmployeeId: payload.record.employeeId,
-    });
+    const { report, snapshot } = await generatePayrollReport(month, companyId, new Set([employeeId]));
+    res.json({ report, snapshot, generatedEmployeeId: employeeId });
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error("Failed to generate payroll report entry:", error);
@@ -2529,6 +2504,22 @@ app.post("/api/payroll/restore", authMiddleware, async (req, res) => {
   }
 });
 
+async function getSavedPayrollDeductions(month, companyId) {
+  const report = await store.getPayrollReportByMonthCompany(month, companyId);
+  if (!report?.generated_at) return [];
+
+  const snapshot = parseSnapshotJson(report.snapshot_json);
+  if ((snapshot.month && snapshot.month !== month)
+      || (snapshot.company?.id != null && Number(snapshot.company.id) !== Number(companyId))
+      || !Array.isArray(snapshot.records)) return [];
+
+  return snapshot.records.flatMap((record) => {
+    const employeeId = sanitizeText(record?.employeeId, 60);
+    const deductionEntered = toNumber(record?.deductionEntered);
+    return employeeId && deductionEntered > 0 ? [{ employeeId, deductionEntered }] : [];
+  });
+}
+
 app.get("/api/payroll/:month", authMiddleware, async (req, res) => {
   const { month } = req.params;
   if (!isValidMonth(month)) {
@@ -2540,8 +2531,11 @@ app.get("/api/payroll/:month", authMiddleware, async (req, res) => {
   if (!companyId) return;
 
   try {
-    const records = await listMergedPayrollMonthRecords(month, companyId);
-    res.json({ records });
+    const [records, savedDeductions] = await Promise.all([
+      listMergedPayrollMonthRecords(month, companyId),
+      getSavedPayrollDeductions(month, companyId).catch(() => []),
+    ]);
+    res.json({ records, savedDeductions });
   } catch (error) {
     res.status(500).json({ error: "Failed to fetch payroll month data." });
   }

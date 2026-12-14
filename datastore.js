@@ -794,6 +794,18 @@ function createSqliteStore(baseDir) {
       );
     },
 
+    async listEmployeePayrollThroughMonth(companyId, employeeId, month) {
+      return all(
+        `SELECT id, company_id, month, employee_id, employee_name, designation,
+                present_salary, increment, old_advance_taken, extra_advance_added,
+                deduction_entered, days_absent, comment, position_index
+         FROM payroll_entries
+         WHERE company_id = ? AND employee_id = ? AND month <= ? AND employee_id NOT IN (?, ?)
+         ORDER BY month, position_index, id`,
+        [companyId, employeeId, month, PAYROLL_REPORT_ROW_ID, EMPLOYEE_VERIFICATION_ROW_ID]
+      );
+    },
+
     async deletePayrollByMonthCompany(month, companyId) {
       await run("DELETE FROM payroll_entries WHERE month = ? AND company_id = ? AND employee_id NOT IN (?, ?)", [month, companyId, PAYROLL_REPORT_ROW_ID, EMPLOYEE_VERIFICATION_ROW_ID]);
     },
@@ -976,11 +988,11 @@ function createSqliteStore(baseDir) {
       return { id: result.lastID };
     },
 
-    async savePayrollReportSnapshot(month, companyId, payload) {
-      const existing = await this.getPayrollReportByMonthCompany(month, companyId);
+    async savePayrollReportSnapshot(month, companyId, payload, existingReport) {
+      const existing = existingReport === undefined ? await this.getPayrollReportByMonthCompany(month, companyId) : existingReport;
       const snapshotJson = JSON.stringify(payload?.snapshot || {});
       if (existing && !existing.legacy) {
-        await run(
+        const result = await run(
           `UPDATE payroll_reports
            SET checked_at = ?, generated_at = ?, employee_count = ?, snapshot_json = ?, updated_at = CURRENT_TIMESTAMP
            WHERE id = ?`,
@@ -992,6 +1004,7 @@ function createSqliteStore(baseDir) {
             existing.id,
           ]
         );
+        if (!result.changes) throw new Error("Payroll report was unavailable when saving.");
         return { id: existing.id };
       }
 
@@ -1601,6 +1614,22 @@ function createFirebaseStore(baseDir) {
         });
     },
 
+    async listEmployeePayrollThroughMonth(companyId, employeeId, month) {
+      if ([PAYROLL_REPORT_ROW_ID, EMPLOYEE_VERIFICATION_ROW_ID].includes(employeeId)) return [];
+      const numericEmployeeId = Number(employeeId);
+      const entries = col("payroll_entries");
+      const query = Number.isFinite(numericEmployeeId) && String(numericEmployeeId) === employeeId
+        ? entries.where("employee_id", "in", [employeeId, numericEmployeeId])
+        : entries.where("employee_id", "==", employeeId);
+      const snapshot = await query.get();
+      return snapshot.docs
+        .map((docSnap) => docSnap.data() || {})
+        .filter((row) => Number(row.company_id) === Number(companyId) && String(row.month || "") <= month)
+        .sort((a, b) => String(a.month || "").localeCompare(String(b.month || ""))
+          || Number(a.position_index || 0) - Number(b.position_index || 0)
+          || Number(a.id || 0) - Number(b.id || 0));
+    },
+
     async deletePayrollByMonthCompany(month, companyId) {
       const rows = await this.listPayrollByMonthCompany(month, companyId);
       if (rows.length === 0) return;
@@ -1756,8 +1785,8 @@ function createFirebaseStore(baseDir) {
       return { id };
     },
 
-    async savePayrollReportSnapshot(month, companyId, payload) {
-      const existing = await this.getPayrollReportByMonthCompany(month, companyId);
+    async savePayrollReportSnapshot(month, companyId, payload, existingReport) {
+      const existing = existingReport === undefined ? await this.getPayrollReportByMonthCompany(month, companyId) : existingReport;
       const reportId = existing?.id && !existing.legacy ? existing.id : await getCounter("payroll_reports");
       await col("payroll_reports").doc(String(reportId)).set({
         id: Number(reportId),
@@ -2531,6 +2560,20 @@ function createSupabaseStore() {
       return (rows || []).filter((row) => ![PAYROLL_REPORT_ROW_ID, EMPLOYEE_VERIFICATION_ROW_ID].includes(String(row.employee_id || "")));
     },
 
+    async listEmployeePayrollThroughMonth(companyId, employeeId, month) {
+      if ([PAYROLL_REPORT_ROW_ID, EMPLOYEE_VERIFICATION_ROW_ID].includes(employeeId)) return [];
+      return supabaseRest("payroll_entries", {
+        query: {
+          select: "*",
+          company_id: `eq.${Number(companyId)}`,
+          employee_id: `eq.${employeeId}`,
+          month: `lte.${month}`,
+          order: "month.asc,position_index.asc,id.asc",
+        },
+        allowEmpty: true,
+      });
+    },
+
     async deletePayrollByMonthCompany(month, companyId) {
       await supabaseRest("payroll_entries", {
         method: "DELETE",
@@ -2781,8 +2824,8 @@ function createSupabaseStore() {
       return { id: legacyId };
     },
 
-    async savePayrollReportSnapshot(month, companyId, payload) {
-      const existing = await this.getPayrollReportByMonthCompany(month, companyId);
+    async savePayrollReportSnapshot(month, companyId, payload, existingReport) {
+      const existing = existingReport === undefined ? await this.getPayrollReportByMonthCompany(month, companyId) : existingReport;
       const body = {
         checked_at: payload?.checkedAt || existing?.checked_at || "",
         generated_at: payload?.generatedAt || "",
@@ -2792,11 +2835,13 @@ function createSupabaseStore() {
       };
 
       if ((await canUsePayrollReportsTable()) && existing?.id && !existing.legacy) {
-        await supabaseRest("payroll_reports", {
+        const rows = await supabaseRest("payroll_reports", {
           method: "PATCH",
-          query: { id: `eq.${Number(existing.id)}` },
+          query: { id: `eq.${Number(existing.id)}`, select: "id" },
+          headers: { Prefer: "return=representation" },
           body,
         });
+        if (!rows?.length) throw new Error("Payroll report was unavailable when saving.");
         return { id: existing.id };
       }
 
@@ -2824,11 +2869,13 @@ function createSupabaseStore() {
         updated_at: nowIso(),
       };
       if (existing?.id && existing.legacy) {
-        await supabaseRest("payroll_entries", {
+        const rows = await supabaseRest("payroll_entries", {
           method: "PATCH",
-          query: { id: `eq.${Number(existing.id)}` },
+          query: { id: `eq.${Number(existing.id)}`, select: "id" },
+          headers: { Prefer: "return=representation" },
           body: legacyBody,
         });
+        if (!rows?.length) throw new Error("Payroll report was unavailable when saving.");
         return { id: existing.id };
       }
 

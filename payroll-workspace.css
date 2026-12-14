@@ -102,6 +102,18 @@
 #payrollSection .payroll-employee-info { min-width: 0; }
 #payrollSection .payroll-employee-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 4px; }
 #payrollSection .payroll-employee-heading h3 { max-width: 100%; margin: 0; overflow-wrap: anywhere; }
+#payrollSection .payroll-increment-badge {
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid #d7e5ef;
+  border-radius: 5px;
+  background: #edf5fa;
+  color: #284d67;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 #payrollSection .payroll-employee-avatar { flex: 0 0 42px; width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid #dce7f0; border-radius: 50%; color: #365572; background: #eaf1f7; font-size: 14px; font-weight: 600; }
 #payrollSection .payroll-employee-identity h3 { margin: 0; color: var(--payroll-ink) !important; font-size: 17px; font-weight: 650 !important; letter-spacing: -0.4px !important; }
 #payrollSection .payroll-employee-meta { margin: 0; font-size: 11px; color: var(--payroll-muted); line-height: 1.6; }
@@ -179,6 +191,59 @@
 #payrollSection button:focus-visible,
 #payrollSection summary:focus-visible { outline: 2px solid #3984a5 !important; outline-offset: 3px; }
 #appView:has(#payrollSection:not(.hidden)) #appMessage:not(:empty) { position: fixed; z-index: 60; right: 24px; bottom: 24px; max-width: min(430px, calc(100% - 32px)); min-height: 0; margin: 0; padding: 12px 18px; border: 1px solid #dce8e2; border-radius: 9px; background: #fff; box-shadow: 0 5px 24px #172b401a; font-size: 13px; }
+
+#payslipNotifications {
+  position: fixed;
+  z-index: 1100;
+  top: calc(16px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(440px, calc(100% - 32px));
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.payslip-notification {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border: 1px solid #add8bb;
+  border-radius: 10px;
+  background: #f0fbf4;
+  color: #155534;
+  box-shadow: 0 6px 24px #172b4024;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  animation: payslip-notification-enter 240ms ease-out;
+}
+
+.payslip-notification-icon {
+  display: grid;
+  flex: 0 0 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: 50%;
+  background: #14643c;
+  color: #fff;
+}
+
+@keyframes payslip-notification-enter {
+  from { opacity: 0; transform: translateY(-12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .payslip-notification { animation: none; }
+}
+
+@media print {
+  #payslipNotifications { display: none; }
+}
 
 @media (min-width: 1800px) {
   #payrollSection .payroll-editor-grid { grid-template-columns: minmax(0, 1fr) 340px; }
